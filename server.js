@@ -12,7 +12,7 @@ process.on('unhandledRejection', () => {});
 process.on('uncaughtException', () => {});
 
 // ==========================================
-// 💥 FIREBASE CONFIGURATION (From your original file)
+// 💥 FIREBASE CONFIGURATION (Admin Panel)
 // ==========================================
 const firebaseConfig = {
     apiKey: "AIzaSyAN2zZ2FA6W4wbhjtOCmyRv5l4inz1sFk0",
@@ -31,16 +31,17 @@ const dbRef = ref(db, 'botConfig');
 let config = {
     botToken: "", channelId: "", msg_signal: "", msg_win: "", msg_loss: "",
     msg_winloss_enabled: true, sequence_mode: "msg_first", stickers_enabled: true,
-    servers: { '30S': false, '1M': false, '3M': false, '5M': false },
+    servers: { '30S': false, '1M': false, '3M': false, '5M': false }, // Default Off
     stickers: { bigWin: [], smallWin: [], loss: [], numStickers: [] }
 };
 
-// Listen for Firebase Realtime Updates
+// ফায়ারবেস থেকে লাইভ ডাটা সিঙ্ক
 onValue(dbRef, (snapshot) => {
     const data = snapshot.val();
     if(data) {
         config = data;
-        console.log("✅ Firebase Config Synced Successfully!");
+        if(!config.servers) config.servers = { '30S': false, '1M': false, '3M': false, '5M': false };
+        console.log("✅ Firebase Admin Panel Synced Successfully!");
     }
 });
 // ==========================================
@@ -74,34 +75,60 @@ function calculatePrediction(list) {
 
     const lastPeriod = parseInt(list[0].issueNumber.slice(-1)) || 0;
     let numArr = (predSize === "BIG") ? [5,6,7,8,9] : [0,1,2,3,4];
-    
     let n1 = numArr[lastPeriod % 5];
     let n2 = numArr[(lastPeriod + 2) % 5];
     
     return { size: predSize, nums: [n1, n2] };
 }
 
-// Firebase থেকে পাওয়া টোকেন দিয়ে মেসেজ পাঠানো
+// Telegram Message & Sticker Senders
 async function sendMsgToTelegram(text) {
     if(!config.botToken || !config.channelId || !text) return;
-    const url = `https://api.telegram.org/bot${config.botToken}/sendMessage`;
-    try { await axios.post(url, { chat_id: config.channelId, text: text, parse_mode: 'HTML' }); } catch (e) {}
+    try { await axios.post(`https://api.telegram.org/bot${config.botToken}/sendMessage`, { chat_id: config.channelId, text: text, parse_mode: 'HTML' }); } catch (e) {}
 }
-
-// Firebase থেকে পাওয়া টোকেন দিয়ে স্টিকার পাঠানো
 async function sendStickerToTelegram(stickerId) {
     if(!config.botToken || !config.channelId || !stickerId || stickerId.trim() === "") return;
-    const url = `https://api.telegram.org/bot${config.botToken}/sendSticker`;
-    try { await axios.post(url, { chat_id: config.channelId, sticker: stickerId.trim() }); } catch (e) {}
+    try { await axios.post(`https://api.telegram.org/bot${config.botToken}/sendSticker`, { chat_id: config.channelId, sticker: stickerId.trim() }); } catch (e) {}
 }
 
-// আপনার আগের ফাইলের হুবহু সিকোয়েন্স লজিক (Sticker First / Msg First)
+// 💥 অ্যাডভান্সড মাল্টি-প্রক্সি: Render IP ব্লক করলেও এটি ডাটা নিয়ে আসবে
+async function fetchLotteryData(url) {
+    const timestamp = Date.now();
+    const headers = { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36' };
+    const targetUrl = `${url}?t=${timestamp}`;
+
+    // 1. Direct Fetch
+    try {
+        const res1 = await axios.get(targetUrl, { headers, timeout: 4000 });
+        if (res1.data && res1.data.data && res1.data.data.list) return res1.data;
+    } catch (e) {}
+
+    // 2. Codetabs Proxy Bypass
+    try {
+        const res2 = await axios.get(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`, { timeout: 5000 });
+        if (res2.data && res2.data.data && res2.data.data.list) return res2.data;
+    } catch (e) {}
+
+    // 3. AllOrigins Proxy Bypass
+    try {
+        const res3 = await axios.get(`https://api.allorigins.win/raw?url=${encodeURIComponent(targetUrl)}`, { timeout: 5000 });
+        if (res3.data && res3.data.data && res3.data.data.list) return res3.data;
+    } catch (e) {}
+
+    return null;
+}
+
+// 💥 অ্যাডমিন প্যানেল কন্ট্রোল (এখানেই সিদ্ধান্ত হবে মেসেজ যাবে কি না)
 async function handleTelegramSequence(server, oldPeriod, oldPred, isWin, isNumWin, winningNum, nextPeriodStr, nextPred, nextNumArr) {
-    if (!config.servers || !config.servers[server]) return; 
+    
+    // 🛑 যদি ফায়ারবেস অ্যাডমিন প্যানেলে এই সার্ভারটি OFF থাকে, তবে এখানেই ব্লক করে দিবে! কোনো মেসেজ যাবে না।
+    if (!config.servers || config.servers[server] !== true) {
+        console.log(`[BLOCKED] Telegram forwarding for ${server} is turned OFF in Admin Panel.`);
+        return; 
+    }
 
     let shortOldPeriod = oldPeriod.slice(-5);
     let shortNextPeriod = nextPeriodStr.slice(-5);
-    
     let fancyNextPred = toFancySize(nextPred);
     let fancyNextNumText = toFancyNum(nextNumArr[0]) + "-" + toFancyNum(nextNumArr[1]);
 
@@ -150,19 +177,18 @@ async function handleTelegramSequence(server, oldPeriod, oldPred, isWin, isNumWi
     await sleep(1000);
 
     let signalMsg = config.msg_signal || "Period: {period}\nPrediction: {result}\nLucky Numbers: {number}";
-    signalMsg = signalMsg.replace(/{period}/g, shortNextPeriod)
-                         .replace(/{result}/g, fancyNextPred)
-                         .replace(/{number}/g, fancyNextNumText);
+    signalMsg = signalMsg.replace(/{period}/g, shortNextPeriod).replace(/{result}/g, fancyNextPred).replace(/{number}/g, fancyNextNumText);
     
     await sendMsgToTelegram(signalMsg);
+    console.log(`[SUCCESS] Forwarded signals for ${server} to Telegram.`);
 }
 
-async function fetchServerData(serverType) {
+async function fetchServerCoreData(serverType) {
     try {
-        const res = await axios.get(`${APIS[serverType]}?t=${Date.now()}`);
-        if (!res.data || !res.data.data) return;
+        const responseData = await fetchLotteryData(APIS[serverType]);
+        if (!responseData || !responseData.data || !responseData.data.list) return; // ডাটা না পেলে স্কিপ করবে
         
-        const list = res.data.data.list;
+        const list = responseData.data.list;
         const latest = list[0];
         const actualPeriod = latest.issueNumber;
         const actualNum = parseInt(latest.number);
@@ -207,27 +233,15 @@ async function fetchServerData(serverType) {
             sData.predNum = calc.nums;
             sData.nextPStr = (BigInt(actualPeriod) + 1n).toString();
             sData.history.unshift({ p: sData.nextPStr, s: sData.pred, n: sData.predNum, status: 'WAIT', actN: '-' });
-            
-            // Initial Start Signal if server is enabled in Firebase
-            if (config.servers && config.servers[serverType]) {
-                let shortNext = sData.nextPStr.slice(-5);
-                let fancyPred = toFancySize(sData.pred);
-                let fancyNumText = toFancyNum(sData.predNum[0]) + "-" + toFancyNum(sData.predNum[1]);
-                
-                let signalMsg = config.msg_signal || "Period: {period}\nPrediction: {result}\nLucky Numbers: {number}";
-                signalMsg = signalMsg.replace(/{period}/g, shortNext)
-                                     .replace(/{result}/g, fancyPred)
-                                     .replace(/{number}/g, fancyNumText);
-                await sendMsgToTelegram(signalMsg);
-            }
+            console.log(`✅ [${serverType}] Data Fetched & UI Updated!`);
         }
     } catch (e) {}
 }
 
-setInterval(() => fetchServerData('30S'), 2000);
-setInterval(() => fetchServerData('1M'), 3000);
-setInterval(() => fetchServerData('3M'), 5000);
-setInterval(() => fetchServerData('5M'), 7000);
+setInterval(() => fetchServerCoreData('30S'), 2000);
+setInterval(() => fetchServerCoreData('1M'), 3000);
+setInterval(() => fetchServerCoreData('3M'), 5000);
+setInterval(() => fetchServerCoreData('5M'), 7000);
 
 // API for Frontend UI
 app.get('/api/state', (req, res) => { res.json(state); });
